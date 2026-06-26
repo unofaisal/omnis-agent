@@ -1,6 +1,7 @@
-# omnis_hernes/agent/conversation.py
+# omnis_hermes/agent/conversation.py
 from typing import Optional
 from agent_types.messages import Message, MessageList
+
 
 class Conversation:
     def __init__(self):
@@ -21,7 +22,7 @@ class Conversation:
             "role": "tool",
             "tool_call_id": tool_call_id,
             "name": name,
-            "content": content
+            "content": content,
         })
 
     def get_messages(self) -> MessageList:
