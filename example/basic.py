@@ -4,7 +4,7 @@ from openai import AsyncOpenAI
 
 from .agent.conversation import Conversation
 from .agent.agent import Agent
-from .providers.openai import OpenAIProvider
+from .openai import OpenAIProvider
 from .tools.registry import ToolRegistry
 from .skills.loader import SkillLoader
 from .tools.decorator import tool

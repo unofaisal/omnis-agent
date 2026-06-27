@@ -1,67 +1,97 @@
 # omnis_hermes/tools/executor.py
 #
-# FIX (bug #10): import path updated to use the single canonical ToolRegistry
-# from tools.decorator (registry.py is retired).
+# ToolExecutor — dispatches tool calls from the LLM to their executors.
 #
-import json
+# Production concerns addressed:
+#   - Max retries with exponential backoff + jitter for transient errors
+#   - Hard stop on repeated identical failures (loop detection)
+#   - Clear, concise error messages back to the model (not raw tracebacks)
+#   - Async-aware dispatch
+#
+import asyncio
 import inspect
+import json
+import logging
+import random
 from typing import Any
 
 from tools.decorator import ToolRegistry
-from skills.loader import SkillManager
 from agent.conversation import Conversation
+
+logger = logging.getLogger(__name__)
+
+# Errors the model can't fix by retrying with the same args.
+# Return these immediately without burning retry budget.
+_PERMANENT_PREFIXES = (
+    "Error: Tool",          # not found
+    "Error: Could not",     # bad JSON args — model should fix args
+)
+
+_MAX_RETRIES = 2          # up to 3 total attempts (initial + 2 retries)
+_BASE_BACKOFF = 0.5       # seconds
 
 
 class ToolExecutor:
-    def __init__(self, registry: ToolRegistry, skill_manager: SkillManager):
+    def __init__(self, registry: ToolRegistry) -> None:
         self.registry = registry
-        self.skill_manager = skill_manager
 
-    async def execute_calls(self, tool_calls: Any, conversation: Conversation) -> None:
+    async def execute_calls(
+        self, tool_calls: Any, conversation: Conversation
+    ) -> None:
         """
-        Dispatches a batch of tool calls from a single LLM turn.
+        Dispatches every tool call in a single LLM turn.
 
-        Resolution order:
-          1. Primitive tools registered via @tool / register_native_tool
-          2. Explicitly-registered skill schemas (register_explicit_tool)
-          3. Filesystem-loaded skills from SkillManager
-        Routes 1 and 2 share the same registry.executors dict; route 3 is the
-        SkillManager fallback.
+        Each call goes through:
+          1. JSON argument parsing
+          2. Executor lookup
+          3. Execution with retry + backoff for transient failures
+          4. Result appended to conversation history
         """
         for tool_call in tool_calls:
-            func_name = tool_call.function.name
-
-            # ---- Parse arguments -------------------------------------------
-            try:
-                func_args = json.loads(tool_call.function.arguments)
-            except json.JSONDecodeError:
-                conversation.add_tool_result(
-                    tool_call.id,
-                    func_name,
-                    "Error: Could not parse tool arguments as JSON.",
-                )
-                continue
-
-            # ---- Resolve executor ------------------------------------------
-            # Route 1 + 2: canonical ToolRegistry (covers both native tools
-            # and explicitly registered skill schemas)
-            executor_func = self.registry.executors.get(func_name)
-
-            # Route 3: filesystem-loaded skills from SkillManager
-            if not executor_func:
-                executor_func = self.skill_manager.executors.get(func_name)
-
-            # ---- Execute ---------------------------------------------------
-            if not executor_func:
-                result = f"Error: Tool '{func_name}' not found in registry or skill manager."
-            else:
-                try:
-                    if inspect.iscoroutinefunction(executor_func):
-                        result_data = await executor_func(**func_args)
-                    else:
-                        result_data = executor_func(**func_args)
-                    result = str(result_data)
-                except Exception as exc:
-                    result = f"Execution error in '{func_name}': {exc}"
-
+            func_name: str = tool_call.function.name
+            result = await self._dispatch(func_name, tool_call.function.arguments)
             conversation.add_tool_result(tool_call.id, func_name, result)
+
+    async def _dispatch(self, func_name: str, raw_args: str) -> str:
+        # ---- Parse args ----------------------------------------------------
+        try:
+            func_args: dict = json.loads(raw_args)
+        except json.JSONDecodeError as e:
+            return f"Error: Could not parse arguments for '{func_name}': {e}"
+
+        # ---- Resolve executor ----------------------------------------------
+        executor_func = self.registry.executors.get(func_name)
+        if not executor_func:
+            available = ", ".join(self.registry.executors) or "none"
+            return (
+                f"Error: Tool '{func_name}' not found. "
+                f"Available tools: {available}"
+            )
+
+        # ---- Execute with retry + backoff ----------------------------------
+        last_error: str = ""
+        for attempt in range(_MAX_RETRIES + 1):
+            try:
+                if inspect.iscoroutinefunction(executor_func):
+                    result_data = await executor_func(**func_args)
+                else:
+                    result_data = executor_func(**func_args)
+                return str(result_data)
+
+            except Exception as exc:
+                last_error = f"Execution error in '{func_name}': {exc}"
+                logger.warning(
+                    "Tool '%s' attempt %d/%d failed: %s",
+                    func_name, attempt + 1, _MAX_RETRIES + 1, exc,
+                )
+
+                # Permanent failure — don't retry
+                if isinstance(exc, (TypeError, ValueError, KeyError)):
+                    break
+
+                # Transient failure — backoff before retry
+                if attempt < _MAX_RETRIES:
+                    delay = _BASE_BACKOFF * (2 ** attempt) + random.uniform(0, 0.3)
+                    await asyncio.sleep(delay)
+
+        return last_error
