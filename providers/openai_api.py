@@ -32,14 +32,12 @@ class OpenAIProvider:
     def __init__(self, model: str = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning") -> None:
         self.model = model
         self.client = AsyncOpenAI(
-            # api_key=os.environ["OPENROUTER_API_KEY"],
-            # base_url="https://openrouter.ai/api/v1",
-            api_key=os.environ["NVIDIA_API_KEY"],
-            base_url="https://integrate.api.nvidia.com/v1",
+            api_key=os.environ["OPENROUTER_API_KEY"],
+            base_url="https://openrouter.ai/api/v1",
+            # api_key=os.environ["NVIDIA_API_KEY"],
+            # base_url="https://integrate.api.nvidia.com/v1",
         )
-        # self.client = OpenAI(
         
-        # )
 
     async def generate(
         self,
